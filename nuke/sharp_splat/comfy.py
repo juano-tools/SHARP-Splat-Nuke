@@ -12,6 +12,7 @@ import os
 import shlex
 import subprocess
 import tempfile
+import threading
 import time
 from urllib import request
 from urllib.error import HTTPError, URLError
@@ -27,6 +28,7 @@ START_TIMEOUT = 300
 NO_WINDOW = 0x08000000  # CREATE_NO_WINDOW
 _url = None     # el que respondió la última vez
 _server = None  # PID del ComfyUI que abrió SHARP Splat
+_opening = threading.Lock()  # varios Generar a la vez (fotos de set): uno solo abre ComfyUI
 
 
 class Graph(object):
@@ -230,6 +232,11 @@ def _running(pid):
 
 def wait_for_server(progress=None):
     """Deja ComfyUI respondiendo: lo abre si está cerrado y espera hasta START_TIMEOUT."""
+    with _opening:
+        _wait_for_server(progress)
+
+
+def _wait_for_server(progress):
     global _server, _url
     if server():
         return
@@ -298,8 +305,36 @@ def _call(path, body=None):
         raise RuntimeError("ComfyUI dejó de responder (%s)." % exc)
 
 
+def free_gpu():
+    """Suelta la VRAM que ComfyUI deja ocupada al terminar (SHARP: unos 5 GB), para que otros nodos de Nuke la tengan.
+    /free descarga los modelos del ComfyUI principal, pero el de SHARP vive en un worker aislado de comfy-env al que
+    /free no llega (medido 2026-11-11): se cierra ese worker, y comfy-env lo vuelve a abrir en el próximo Generar.
+    shortcut: cierra los workers 'sharp-nodes' de cualquier ComfyUI de la máquina, no solo del que respondió;
+    filtrar por proceso padre si alguien llega a tener dos ComfyUI generando a la vez."""
+    url = server()
+    if url:
+        try:
+            request.urlopen(request.Request(url + "/free", data=b'{"unload_models": true, "free_memory": true}',
+                                            headers={"Content-Type": "application/json"}), timeout=10).close()
+        except (URLError, OSError):
+            pass
+    subprocess.run(
+        ["powershell", "-NoProfile", "-NonInteractive", "-Command",
+         "Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | Where-Object { "
+         "$_.CommandLine -like '*persistent_worker.py*' -and $_.ExecutablePath -like '*sharp-nodes*' } | "
+         "ForEach-Object { Stop-Process -Id $_.ProcessId -Force }"],
+        capture_output=True, timeout=30, creationflags=NO_WINDOW)
+
+
 def run(workflow):
-    """Encola el workflow y espera a que termine. Devuelve su entrada del historial."""
+    """Encola el workflow y espera a que termine. Devuelve su entrada del historial. Al salir suelta la VRAM."""
+    try:
+        return _run(workflow)
+    finally:
+        free_gpu()
+
+
+def _run(workflow):
     pid = _call("/prompt", json.dumps({"prompt": workflow}).encode("utf-8"))["prompt_id"]
     while True:
         hist = _call("/history/%s" % pid).get(pid) or {}

@@ -98,6 +98,45 @@ def generate(exr, isolation, focal, filmback, prefix, colorspace, opts, progress
     raise RuntimeError("SHARP-HDR no devolvió el .nk o el .ply (revisa la consola de ComfyUI).")
 
 
+# --- archivos ---------------------------------------------------------------------------------
+
+NK_SUFFIX = "_nuke_camera.nk"
+
+
+def keep_outputs(paths, dest):
+    """Mueve a dest lo que usa el nodo (el .nk de cámara, el PLY de splats y la malla proxy), con las rutas del .nk
+    al día, y borra el resto de la corrida (PLY crudo, preview, plate reescrito: unos 155 MB). Devuelve las rutas
+    nuevas y la raíz de la versión (todo lo suyo empieza así; el sello de tiempo de SHARP-HDR la hace única)."""
+    import glob
+    import shutil
+    os.makedirs(dest, exist_ok=True)
+    with open(paths["nk"], encoding="latin-1") as f:
+        text = f.read()
+    new = {}
+    for k in ("ply", "obj"):
+        if paths.get(k):
+            new[k] = dest + "/" + os.path.basename(paths[k])
+            shutil.move(paths[k], new[k])
+            text = text.replace(paths[k], new[k])
+    new["nk"] = dest + "/" + os.path.basename(paths["nk"])
+    with open(new["nk"], "w", encoding="latin-1") as f:
+        f.write(text)
+    if os.path.abspath(new["nk"]) != os.path.abspath(paths["nk"]):
+        os.remove(paths["nk"])
+    if paths["nk"].endswith(NK_SUFFIX):
+        for f in glob.glob(glob.escape(paths["nk"][:-len(NK_SUFFIX)]) + "*"):
+            try:
+                os.remove(f)
+            except OSError:
+                pass  # abierto en otro lado: queda en el output de ComfyUI
+    return new, new["nk"][:-len(NK_SUFFIX)] if new["nk"].endswith(NK_SUFFIX) else os.path.splitext(new["ply"])[0]
+
+
+def version_files(stem):
+    import glob
+    return glob.glob(glob.escape(stem) + "*")
+
+
 # --- piso -------------------------------------------------------------------------------------
 
 def read_ply(path):
@@ -150,20 +189,180 @@ def fit_box(W, cam_pos, k=3.0):
     return [round(float(v), 2) for v in np.r_[Q.min(0), Q.max(0)]]
 
 
+def _write_ply(dst, header, a):
+    """Escribe el PLY con el conteo del header al día; a medio escribir no queda con el nombre final."""
+    header = re.sub(rb"element vertex \d+", b"element vertex %d" % len(a), header)
+    with open(dst + ".tmp", "wb") as f:
+        f.write(header)
+        a.tofile(f)
+    os.replace(dst + ".tmp", dst)
+
+
 def crop_ply(src, dst, box, R, s, T):
-    """Copia de src con solo los splats dentro de box (mundo nivelado, metros). Devuelve (quedan, total)."""
+    """Copia de src con solo los splats dentro de box (en el mundo del nodo): una caja (xmin, ymin, zmin, xmax,
+    ymax, zmax) o una forma de FieldShape (dict, ver inside_shape). Devuelve (quedan, total)."""
     import numpy as np
     header, a = _ply_raw(src)
     W = to_world(np.stack([a["x"], a["y"], a["z"]], 1).astype(np.float64), R, s, T)
-    keep = np.all((W >= box[:3]) & (W <= box[3:]), 1)
+    keep = inside_shape(W, box) if isinstance(box, dict) else np.all((W >= box[:3]) & (W <= box[3:]), 1)
     if not keep.any():  # un PLY sin splats rompe el GeoReference ("Error translating PLY to USD")
-        raise RuntimeError("La caja quedó vacía: no hay splats dentro.")
-    header = re.sub(rb"element vertex \d+", b"element vertex %d" % keep.sum(), header)
-    with open(dst + ".tmp", "wb") as f:  # a medio escribir no queda con el nombre final
-        f.write(header)
-        a[keep].tofile(f)
-    os.replace(dst + ".tmp", dst)
+        raise RuntimeError("La %s quedó vacía: no hay splats dentro." % ("forma" if isinstance(box, dict) else "caja"))
+    _write_ply(dst, header, a[keep])
     return int(keep.sum()), len(a)
+
+
+# --- formas de FieldShape -----------------------------------------------------------------------
+# El test de "dentro" de las 8 formas de la FieldShape de Nuke 17 viene de DBS_SplatTrain (David Borrull, MIT),
+# que lo verificó píxel a píxel contra GeoDeletePoints: un splat está dentro si su centro lo está.
+
+def shape_matrix(text):
+    """Tcl 'value FieldShape1.knob.matrix' (su transformación completa en el cuadro actual, por filas:
+    '{1 0 0 tx} {0 1 0 ty} ...') -> 16 valores por filas."""
+    v = [float(x) for x in text.replace("{", " ").replace("}", " ").split()]
+    if len(v) != 16:
+        raise ValueError("no es una matriz 4x4: %r" % text)
+    return v
+
+
+def inside_shape(W, shape):
+    """Máscara de los puntos W (N x 3, en el mundo) dentro de la forma. shape = {'shape', 'matrix' (16 valores por
+    filas) y los parámetros de la FieldShape: radius, height, top_radius, minor_radius, bounds, point_a, point_b}.
+    En su espacio: sphere (radio), ellipsoid y box (bounds), cylinder y cone (a lo largo de Y, centrados), torus
+    (anillo radius, tubo minor_radius, alrededor de Y), line_segment (cápsula de a a b) y plane (y <= 0)."""
+    import numpy as np
+    try:
+        M = np.linalg.inv(np.asarray(shape["matrix"], float).reshape(4, 4))
+    except np.linalg.LinAlgError:
+        raise ValueError("la transformación de la forma es plana (escala 0)")
+    L = W @ M[:3, :3].T + M[:3, 3]
+    x, y, z = L.T
+    kind, r, h = shape["shape"], float(shape.get("radius", 0.5)), float(shape.get("height", 1.0))
+    if kind == "sphere":
+        return x * x + y * y + z * z <= r * r
+    if kind in ("box", "ellipsoid"):
+        b = np.asarray(shape.get("bounds", (-0.5, -0.5, -0.5, 0.5, 0.5, 0.5)), float)
+        if kind == "box":
+            return np.all((L >= b[:3]) & (L <= b[3:]), 1)
+        c, ax = (b[:3] + b[3:]) / 2, np.maximum(np.abs(b[3:] - b[:3]) / 2, 1e-9)
+        return (((L - c) / ax) ** 2).sum(1) <= 1.0
+    if kind in ("cylinder", "cone"):
+        top = float(shape.get("top_radius", 0.3)) if kind == "cone" else r
+        rad = r + (top - r) * (y + h / 2) / h if h else np.full(len(y), r)
+        return (np.abs(y) <= h / 2) & (x * x + z * z <= rad * rad)
+    if kind == "torus":
+        return (np.hypot(x, z) - r) ** 2 + y * y <= float(shape.get("minor_radius", 0.3)) ** 2
+    if kind == "line_segment":
+        a, d = np.asarray(shape.get("point_a", (0, 0, 0)), float), np.asarray(shape.get("point_b", (0, 1, 0)), float)
+        d = d - a
+        t = np.clip((L - a) @ d / max(float(d @ d), 1e-20), 0, 1)
+        return ((L - a - t[:, None] * d) ** 2).sum(1) <= r * r
+    if kind == "plane":
+        return y <= 0.0
+    raise ValueError("forma desconocida: %s" % kind)
+
+
+def matte_ply(src, dst, shape, R, s, T):
+    """Copia de src para un matte (idea de DBS_SplatMatte): los splats dentro de la forma en blanco y el resto en negro
+    opaco, con su posición, tamaño y opacidad. Renderizada por la cámara da el matte de lo que la forma encierra,
+    con la oclusión de la escena y bordes suaves. Devuelve (dentro, total)."""
+    import numpy as np
+    header, a = _ply_raw(src)
+    inside = inside_shape(to_world(np.stack([a["x"], a["y"], a["z"]], 1).astype(np.float64), R, s, T), shape)
+    v = np.where(inside, 0.5, -0.5) / SH_C0  # color = 0.5 + SH_C0 * f_dc: 1 dentro, 0 fuera
+    for n in a.dtype.names:
+        if n.startswith("f_dc_"):
+            a[n] = v
+        elif n.startswith("f_rest_"):
+            a[n] = 0.0  # sin brillo que cambie con la vista
+    _write_ply(dst, header, a)
+    return int(inside.sum()), len(a)
+
+
+def decimate_ply(src, dst, keep):
+    """Copia liviana con los keep splats más visibles: opacidad x área de los dos ejes mayores (criterio de
+    DBS_SplatTrain). Mantiene el orden del archivo. Devuelve (quedan, total)."""
+    import numpy as np
+    header, a = _ply_raw(src)
+    if keep >= len(a):
+        raise RuntimeError("tiene %d splats: un proxy de %d no sería más liviano" % (len(a), keep))
+    sc = np.stack([a["scale_%d" % i] for i in range(3)], 1).astype(np.float64)
+    score = np.exp(np.minimum(sc.sum(1) - sc.min(1), 80.0)) / (1.0 + np.exp(-np.clip(a["opacity"].astype(np.float64), -60, 60)))
+    _write_ply(dst, header, a[np.sort(np.argpartition(-score, keep)[:keep])])
+    return keep, len(a)
+
+
+# --- cámaras Nuke <-> COLMAP --------------------------------------------------------------------
+# Nuke: cámara -> mundo, mira hacia -Z con Y arriba. COLMAP: mundo -> cámara, mira hacia +Z con Y abajo.
+
+FLIP_YZ = ((1, 0, 0), (0, -1, 0), (0, 0, -1))
+
+
+def nuke_to_colmap(R, C):
+    """Giro R (cámara -> mundo) y posición C de una cámara de Nuke -> (qw, qx, qy, qz, tx, ty, tz) de COLMAP."""
+    import numpy as np
+    Rw = (np.asarray(R, float) @ np.array(FLIP_YZ, float)).T  # mundo -> cámara
+    return list(_quat(Rw)) + list(-Rw @ np.asarray(C, float))
+
+
+def colmap_to_nuke(qt):
+    """(qw, qx, qy, qz, tx, ty, tz) de COLMAP -> (R cámara -> mundo, posición) de Nuke."""
+    import numpy as np
+    w, x, y, z = np.asarray(qt[:4], float) / np.linalg.norm(qt[:4])
+    Rw = np.array([[1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)],
+                   [2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)],
+                   [2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)]])
+    return Rw.T @ np.array(FLIP_YZ, float), -Rw.T @ np.asarray(qt[4:], float)
+
+
+def _quat(R):
+    """Matriz de rotación -> cuaternión (w, x, y, z), estable también con giros cercanos a 180°."""
+    import numpy as np
+    K = np.array([[R[0, 0] - R[1, 1] - R[2, 2], 0, 0, 0],
+                  [R[0, 1] + R[1, 0], R[1, 1] - R[0, 0] - R[2, 2], 0, 0],
+                  [R[0, 2] + R[2, 0], R[1, 2] + R[2, 1], R[2, 2] - R[0, 0] - R[1, 1], 0],
+                  [R[2, 1] - R[1, 2], R[0, 2] - R[2, 0], R[1, 0] - R[0, 1], R[0, 0] + R[1, 1] + R[2, 2]]]) / 3.0
+    w, v = np.linalg.eigh(K, UPLO="L")
+    x, y, z, qw = v[:, np.argmax(w)]
+    return np.array([qw, x, y, z]) * (1 if qw >= 0 else -1)
+
+
+def merge_plys(items, dst, cams=None, tol=0.0):
+    """Un solo PLY con los splats de varios, cada uno llevado a su mundo. items = [(ply, R, escala, T), ...].
+    Además de la posición, cada splat lleva su tamaño (log, + ln escala) y su giro (cuaternión w, x, y, z).
+    Con cams = [(f_px, (W, H)), ...] (la cámara de SHARP de cada uno) y tol > 0, quita los repetidos donde
+    se superponen (overlap_keep). Devuelve (quedaron, quitados)."""
+    import numpy as np
+    header, raw = None, []
+    for src, R, s, T in items:
+        h, a = _ply_raw(src)
+        if raw and a.dtype != raw[0].dtype:
+            raise RuntimeError("Los PLY no tienen las mismas propiedades: %s" % os.path.basename(src))
+        header = header or h
+        raw.append(a)
+    Ps = [np.stack([a["x"], a["y"], a["z"]], 1).astype(np.float64) for a in raw]
+    keep = overlap_keep(Ps, [it[1:] for it in items], cams, tol) if cams and tol > 0 else [None] * len(raw)
+    parts = []
+    for (src, R, s, T), a, P, k in zip(items, raw, Ps, keep):
+        a, P = (a, P) if k is None else (a[k], P[k])
+        a = a.copy()
+        P = to_world(P, R, s, T)
+        a["x"], a["y"], a["z"] = P[:, 0], P[:, 1], P[:, 2]
+        for k in ("scale_0", "scale_1", "scale_2"):
+            a[k] += np.log(s)
+        w0, x0, y0, z0 = _quat(np.asarray(R, float))
+        w1, x1, y1, z1 = (a["rot_%d" % i].astype(np.float64) for i in range(4))
+        a["rot_0"] = w0 * w1 - x0 * x1 - y0 * y1 - z0 * z1
+        a["rot_1"] = w0 * x1 + x0 * w1 + y0 * z1 - z0 * y1
+        a["rot_2"] = w0 * y1 - x0 * z1 + y0 * w1 + z0 * x1
+        a["rot_3"] = w0 * z1 + x0 * y1 - y0 * x1 + z0 * w1
+        parts.append(a)
+    out = np.concatenate(parts)
+    header = re.sub(rb"element vertex \d+", b"element vertex %d" % len(out), header)
+    with open(dst + ".tmp", "wb") as f:
+        f.write(header)
+        out.tofile(f)
+    os.replace(dst + ".tmp", dst)
+    return len(out), sum(len(a) for a in raw) - len(out)
 
 
 def preview_ply(src, acescg=True):
@@ -233,6 +432,231 @@ def floor_orient(P, opacity):
     rz = np.arctan2(n[0], n[1])                  # Rz lleva la normal al plano YZ...
     rx = -np.arctan2(n[2], np.hypot(n[0], n[1]))  # ...y Rx la deja en +Y
     return float(np.degrees(rx)), float(np.degrees(rz)), float(-(n @ c))
+
+
+# --- matchmove --------------------------------------------------------------------------------
+
+def cam_pose(world_matrix):
+    """world_matrix de Nuke (16 valores, por filas) -> (R sin escala, posición) de la cámara en el mundo."""
+    import numpy as np
+    M = np.array(world_matrix, float).reshape(4, 4)
+    return M[:3, :3] / np.linalg.norm(M[:3, :3], axis=0), M[:3, 3].copy()
+
+
+def _project(Q, f_px, size):
+    """Puntos en el espacio de una cámara de SHARP (mira hacia -Z) -> (u, v, z, adentro): píxel, distancia
+    hacia -Z y si caen delante de la cámara y dentro del cuadro."""
+    import numpy as np
+    W, H = size
+    z = -Q[:, 2]
+    front = z > 1e-6
+    zs = np.where(front, z, 1.0)
+    u, v = W / 2.0 + f_px * Q[:, 0] / zs, H / 2.0 + f_px * Q[:, 1] / zs
+    return u, v, z, front & (u >= 0) & (u < W) & (v >= 0) & (v < H)
+
+
+def _depth_map(u, v, z, size, cell=8):
+    """Profundidad de la capa visible por celda de cell px (percentil 25 de z, para quedarse con la de adelante).
+    u, v dentro del cuadro. Devuelve una función (u, v) -> profundidad, NaN donde la celda está vacía."""
+    import numpy as np
+    W, H = size
+    gw = int(W // cell) + 1
+    ci = (np.asarray(v) // cell).astype(int) * gw + (np.asarray(u) // cell).astype(int)
+    order = np.lexsort((z, ci))
+    cells, start, count = np.unique(ci[order], return_index=True, return_counts=True)
+    dmap = np.full(gw * (int(H // cell) + 1), np.nan)
+    dmap[cells] = np.asarray(z)[order][start + (count - 1) // 4]
+    return lambda pu, pv: dmap[(np.asarray(pv) // cell).astype(int) * gw + (np.asarray(pu) // cell).astype(int)]
+
+
+def overlap_keep(Ps, poses, cams, tol):
+    """Qué splats quedan al juntar: cada uno completa lo que los demás no ven, sin repetir superficies.
+    Ps: posiciones de cada PLY en el espacio de su cámara de SHARP; poses: (R, s, T) de ese espacio al mundo;
+    cams: (f_px, (W, H)). Un splat sale cuando otra cámara ve esa zona y:
+    - está escondido en su propia cámara (una capa que SHARP inventó detrás de algo) y la otra cámara ve hasta
+      ahí o más allá; o
+    - es de la capa visible, la otra cámara ve la misma superficie (su capa visible a menos de tol de
+      profundidad relativa) y la ve mejor (menos metros por píxel: distancia / focal).
+    Lo que la otra cámara no ve (fuera del cuadro o tapado para ella) queda.
+    shortcut: lo que ninguna cámara ve de frente queda repetido (cada una lo inventa); si molesta, recortar."""
+    import numpy as np
+    depth = []
+    for P, (f, size) in zip(Ps, cams):
+        u, v, z, ok = _project(P, f, size)
+        depth.append(_depth_map(u[ok], v[ok], z[ok], size))
+    keep = []
+    for i, (P, (R, s, T), (f, size)) in enumerate(zip(Ps, poses, cams)):
+        u, v, z, ok = _project(P, f, size)
+        hidden = np.zeros(len(P), bool)
+        hidden[ok] = z[ok] > depth[i](u[ok], v[ok]) * (1 + tol)  # celda vacía (NaN) = no escondido
+        fp = s * np.linalg.norm(P, axis=1) / f
+        X = to_world(P, R, s, T)
+        drop = np.zeros(len(P), bool)
+        for j, ((Rj, sj, Tj), (fj, size_j)) in enumerate(zip(poses, cams)):
+            if j == i:
+                continue
+            Q = (X - np.asarray(Tj)) @ np.asarray(Rj) / sj  # mundo -> espacio de la cámara j
+            uj, vj, zj, okj = _project(Q, fj, size_j)
+            rel = np.full(len(P), np.nan)
+            rel[okj] = zj[okj] / depth[j](uj[okj], vj[okj])  # 1 = sobre la capa visible de j; < 1 = delante
+            fpj = sj * np.linalg.norm(Q, axis=1) / fj
+            better = (fpj < fp) | ((fpj == fp) & (j < i))  # empate (la misma vista dos veces): queda el primero
+            with np.errstate(invalid="ignore"):
+                drop |= (hidden & (rel < 1 + tol)) | (~hidden & (np.abs(rel - 1) < tol) & better)
+        keep.append(~drop)
+    return keep
+
+
+def scale_from_points(u, v, z, Pw, R, T, f_px, size, cell=8):
+    """Escala SHARP -> track: mediana en log de z_track / z_SHARP en los puntos del track que caen sobre la imagen.
+    u, v, z: splats vistos por la cámara de SHARP (z = distancia hacia -Z). Pw: puntos del track en el mundo.
+    R, T: pose de la cámara del track en el cuadro generado. La profundidad de SHARP por celda es el percentil 25,
+    para quedarse con la capa visible. Devuelve (escala, dispersión MAD en log, puntos usados)."""
+    import numpy as np
+    lr = track_ratios(u, v, z, Pw, R, T, f_px, size, cell)[2]
+    if len(lr) < 20:
+        raise RuntimeError("solo %d puntos del track caen sobre el cuadro (hacen falta 20)" % len(lr))
+    med = np.median(lr)
+    return float(np.exp(med)), float(np.median(np.abs(lr - med))), len(lr)
+
+
+def track_ratios(u, v, z, Pw, R, T, f_px, size, cell=8):
+    """Los puntos del track que caen sobre la imagen y tienen splats debajo: (u, v, log(z_track / z_SHARP)).
+    Mismos argumentos que scale_from_points."""
+    import numpy as np
+    depth = _depth_map(u, v, z, size, cell)
+    pu, pv, zt, inside = _project((np.asarray(Pw, float).reshape(-1, 3) - T) @ R, f_px, size)  # mundo -> cámara: R^T (p - T)
+    pu, pv, zt = pu[inside], pv[inside], zt[inside]
+    zs = depth(pu, pv)
+    good = np.isfinite(zs) & (zs > 0)
+    return pu[good], pv[good], np.log(zt[good] / zs[good])
+
+
+def depth_field(pu, pv, lr, size, sigma=0.12, step=32, prior=3.0):
+    """Corrección suave de la profundidad de SHARP sobre la imagen, desde los log-cocientes track/SHARP de los
+    puntos (track_ratios), relativa a su mediana (la escala global ya la pone el mundo). Regresión gaussiana de
+    ancho sigma·W, en 3 pasadas que dejan fuera los puntos a más de 3 MAD; donde hay pocos puntos (menos peso que
+    'prior'), tiende a no corregir. Devuelve una función (u, v) -> log del factor."""
+    import numpy as np
+    W, H = size
+    gx, gy = np.arange(0, W + step, step, dtype=float), np.arange(0, H + step, step, dtype=float)
+    r, sd = lr - np.median(lr), sigma * W
+    Kx = np.exp(-0.5 * ((gx[:, None] - pu[None]) / sd) ** 2)
+    Ky = np.exp(-0.5 * ((gy[:, None] - pv[None]) / sd) ** 2)
+
+    def sampler(field):
+        def at(u, v):
+            fx = np.clip(np.asarray(u, float) / step, 0, len(gx) - 1.001)
+            fy = np.clip(np.asarray(v, float) / step, 0, len(gy) - 1.001)
+            x0, y0 = fx.astype(int), fy.astype(int)
+            ax, ay = fx - x0, fy - y0
+            return ((1 - ay) * ((1 - ax) * field[y0, x0] + ax * field[y0, x0 + 1])
+                    + ay * ((1 - ax) * field[y0 + 1, x0] + ax * field[y0 + 1, x0 + 1]))
+        return at
+
+    w = np.ones(len(r))
+    for _ in range(3):
+        field = ((Ky * (w * r)) @ Kx.T) / ((Ky * w) @ Kx.T + prior)
+        res = r - sampler(field)(pu, pv)
+        w = (np.abs(res) < 3 * 1.4826 * np.median(np.abs(res))).astype(float)
+    return sampler(field)
+
+
+def splat_normals(P, f_px, size, cell=None, radius=3, edge=0.04):
+    """Normales (espacio de SHARP, hacia la cámara) desde la superficie visible de la cámara de SHARP: mapa de
+    profundidad por celdas, derivadas de un solo lado (las que no cruzan un borde de profundidad) y un promedio de
+    radio 'radius' celdas que no mezcla superficies a más de 'edge' de profundidad relativa. Los ejes de las
+    gaussianas no sirven: en SHARP el más corto apunta casi siempre a la cámara (medido).
+    shortcut: los splats escondidos toman la normal de lo visible delante; si en un relight se nota, darles su propio mapa."""
+    import numpy as np
+    W, H = size
+    cell = cell or max(2, int(round(W / 480.0)))  # ~480 celdas de ancho (8 px en UHD)
+    u, v, z, ok = _project(P, f_px, size)
+    depth = _depth_map(u[ok], v[ok], z[ok], size, cell)
+    gx, gy = np.meshgrid(np.arange(cell / 2.0, W, cell), np.arange(cell / 2.0, H, cell))
+    Z = depth(gx.ravel(), gy.ravel()).reshape(gx.shape)
+    X = np.stack([(gx - W / 2.0) / f_px * Z, (gy - H / 2.0) / f_px * Z, -Z], -1)
+
+    def deriv(axis):  # de las dos diferencias, la de menor salto de profundidad (no cruza bordes)
+        Xp = np.pad(X, [(1, 1) if a == axis else (0, 0) for a in range(2)] + [(0, 0)], mode="edge")
+        sl = lambda a, b: tuple(slice(a, b) if i == axis else slice(None) for i in range(2))  # noqa: E731
+        fwd, bwd = Xp[sl(2, None)] - X, X - Xp[sl(None, -2)]
+        pick = np.abs(fwd[..., 2]) <= np.abs(bwd[..., 2])
+        d = np.where(pick[..., None], fwd, bwd)
+        return np.where(np.isfinite(d), d, np.where(np.isfinite(fwd), fwd, bwd))
+
+    N = np.cross(deriv(1), deriv(0))
+    N *= np.where((N * X).sum(-1) > 0, -1, 1)[..., None]  # hacia la cámara (X apunta desde la cámara)
+    acc, Zs = np.zeros_like(N), np.nan_to_num(Z, nan=-1.0)
+    Np = np.pad(np.nan_to_num(N), ((radius, radius), (radius, radius), (0, 0)))
+    Zp = np.pad(Zs, radius, constant_values=-1.0)
+    for dy in range(-radius, radius + 1):
+        for dx in range(-radius, radius + 1):
+            nb = Zp[radius + dy:radius + dy + Z.shape[0], radius + dx:radius + dx + Z.shape[1]]
+            same = (nb > 0) & (np.abs(nb / np.where(Zs > 0, Zs, 1.0) - 1) < edge)
+            acc += same[..., None] * Np[radius + dy:radius + dy + Z.shape[0], radius + dx:radius + dx + Z.shape[1]]
+    n = np.linalg.norm(acc, axis=-1, keepdims=True)
+    Nm = np.where(n > 1e-9, acc / np.maximum(n, 1e-9), np.nan)
+    iy = np.clip((v // cell).astype(int), 0, Z.shape[0] - 1)
+    ix = np.clip((u // cell).astype(int), 0, Z.shape[1] - 1)
+    out = Nm[iy, ix]
+    toward = -P / np.maximum(np.linalg.norm(P, axis=1, keepdims=True), 1e-9)
+    bad = ~np.isfinite(out).all(1) | (P[:, 2] >= 0)
+    out[bad] = toward[bad]  # sin superficie debajo: de frente a la cámara
+    return out.astype(np.float32)
+
+
+def add_normals(src, dst, f_px, size):
+    """Copia de src con nx, ny, nz (splat_normals): GeoReference los pasa al atributo 'normals' del splat, y con
+    eso SplatRender puede iluminarlo (relight). Devuelve dst."""
+    import numpy as np
+    header, a = _ply_raw(src)
+    P = np.stack([a["x"], a["y"], a["z"]], 1).astype(np.float64)
+    N = splat_normals(P, f_px, size)
+    names = [n for n in a.dtype.names if n not in ("nx", "ny", "nz")]
+    b = np.zeros(len(a), [(n, a.dtype[n]) for n in names] + [(k, "<f4") for k in ("nx", "ny", "nz")])
+    for n in names:
+        b[n] = a[n]
+    b["nx"], b["ny"], b["nz"] = N.T
+    lines = [l for l in header.decode("ascii").splitlines() if not re.match(r"property \w+ n[xyz]$", l)]
+    end = lines.index("end_header")
+    header = "\n".join(lines[:end] + ["property float nx", "property float ny", "property float nz"] + lines[end:]) + "\n"
+    with open(dst + ".tmp", "wb") as f:
+        f.write(header.encode("ascii"))
+        b.tofile(f)
+    os.replace(dst + ".tmp", dst)
+    return dst
+
+
+def correct_ply(src, dst, field, f_px, size):
+    """Copia de src con cada splat movido a lo largo de su rayo por exp(field(u, v)) (y su tamaño igual): desde la
+    cámara de SHARP la imagen no cambia; cambia la profundidad. Devuelve el factor mínimo y máximo aplicados."""
+    import numpy as np
+    header, a = _ply_raw(src)
+    P = np.stack([a["x"], a["y"], a["z"]], 1).astype(np.float64)
+    u, v = _project(P, f_px, size)[:2]  # los de detrás de la cámara o fuera del cuadro toman el borde del campo
+    c = np.where(P[:, 2] < 0, field(u, v), 0.0)
+    for k, x in zip("xyz", P.T):
+        a[k] = x * np.exp(c)
+    for k in ("scale_0", "scale_1", "scale_2"):
+        a[k] += c
+    with open(dst + ".tmp", "wb") as f:
+        f.write(header)
+        a.tofile(f)
+    os.replace(dst + ".tmp", dst)
+    return float(np.exp(c.min())), float(np.exp(c.max()))
+
+
+def floor_scale(R, T, floor):
+    """Escala SHARP -> track con un track que tiene el piso en Y=0: altura de la cámara del track sobre ese piso
+    dividida por la altura de la cámara de SHARP sobre el suyo. Devuelve (escala, grados entre el piso de SHARP
+    llevado al mundo del track y el horizontal), el segundo como control."""
+    import numpy as np
+    rx, rz, h = floor
+    if T[1] <= 0:
+        raise RuntimeError("la cámara del track está bajo Y=0: el track no tiene el piso en Y=0")
+    up = R @ (rot_zxy(rx, 0, rz).T @ np.array([0.0, 1.0, 0.0]))  # normal del piso de SHARP en el mundo del track
+    return float(T[1] / h), float(np.degrees(np.arccos(np.clip(up[1], -1, 1))))
 
 
 # --- cards ------------------------------------------------------------------------------------

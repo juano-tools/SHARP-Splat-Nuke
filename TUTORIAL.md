@@ -43,6 +43,7 @@ Con **nivelar piso** marcado (viene así), el nodo busca el piso bajo la cámara
 
 - Si la altura es razonable para el plano (1,5-1,8 m en cámara en mano o en trípode a la altura de los ojos), la escala de SHARP está bien.
 - Si conoces la altura real (está en el reporte de cámara o la puedes deducir del set), escríbela en **altura cámara (m)** y la escena se escala para calzar.
+- Si mediste algo en el set (el ancho de una puerta, la distancia entre dos postes), abre **medidas del set**, arrastra **punto A** y **punto B** en el viewer hasta sus extremos, escribe **medida real (m)** y aprieta **fijar escala**.
 - Si quieres que una pared o una calle quede alineada con un eje, gira la escena con la Y de **girar escena (°)**.
 
 Nada de esto cambia el render desde la cámara original: la cámara se mueve junto con la escena. Si el plano no muestra piso bajo la cámara (un cenital o un primer plano), la nivelación no lo encuentra y la escena queda tal como la entrega SHARP. En ese caso, oriéntala a mano con **girar escena** y **mover escena**.
@@ -86,13 +87,13 @@ La última card creada sigue al punto. Si aprietas Nueva card otra vez, la anter
 
 ## 8. Llévalo al comp y sigue editando con Nuke
 
-En **sacar**, elige *Escena completa (con SplatRender)* y aprieta **Crear**. Sale una copia con la cámara, los splats (GeoReference + GeoTransform), la malla proxy y un SplatRender propio, ya conectados. Esa copia tiene valores fijos y no está enlazada al nodo, así que puedes editarla sin tocar el nodo.
+En **sacar**, elige *Escena completa (con SplatRender)* y aprieta **Crear**. Sale una copia con la cámara, los splats (GeoReference + GeoTransform), la malla proxy y un SplatRender propio, ya conectados. Esa copia no tiene expresiones: puedes editarla sin tocar el nodo. Si después giras o mueves la escena en el nodo, la copia se mueve junto.
 
 Los splats son nativos de Nuke 17, así que les puedes aplicar sus nodos 3D. Ponlos entre el GeoTransform y el SplatRender:
 
 - **Borrar una zona**: un **GeoDeletePoints** con un **FieldShape** en la entrada *mask*. Elige forma *Box*, ubica la caja en el viewer 3D y marca **Invert Points Mask** para borrar lo que queda **fuera** de la caja. Desmárcalo para borrar lo que queda **dentro**, por ejemplo una lámpara. En nuestras pruebas la forma *Box* funcionó bien, pero con *Sphere* los resultados no fueron confiables: revisa siempre el resultado.
 - **Mover, girar o escalar** una parte o todo: **GeoTransform**.
-- **Proyectar** sobre la malla proxy (ReadGeo y TransformGeo de la copia): sirve cuando necesitas una superficie sólida en vez de splats.
+- **Proyectar** el plate: en **sacar**, elige *Setup de proyección (proxy + card)* y aprieta **Crear**. Sale el plate del cuadro proyectado sobre la malla proxy, sobre las cards que hiciste en el paso 7 y sobre una card de fondo, con su ScanlineRender. Anima la cámara de render (o conecta tu cámara en la entrada **cam** antes de Crear) y no toques la del proyector. La card queda a la distancia mediana de los splats: muévela si quieres el fondo en otro lado.
 
 Dos detalles:
 
@@ -105,9 +106,43 @@ Si solo quieres un objeto en 3D (un auto, una persona, un mueble):
 
 1. Dale al plate un alpha del objeto, con roto o un key.
 2. En **modo**, elige *Aislar objeto (alpha)* y aprieta Generar.
-3. Si el borde trae fondo pegado, ajusta la sección *aislar objeto*: **achicar borde (px)** y **quitar negros** son los primeros que conviene probar. Cada control tiene una descripción al dejar el mouse encima.
+3. Si el borde trae fondo pegado, ajusta lo que apareció bajo **modo**: **achicar borde (px)** y **quitar negros** son los primeros que conviene probar. Cada control tiene una descripción al dejar el mouse encima.
 
 El objeto aislado sale como un cartón con volumen hacia la cámara. Sirve para movimientos chicos, no para verlo de lado.
+
+## 10. Variante: en el mundo de un matchmove
+
+Si el plano tiene un camera track, el splat de un cuadro puede seguir todo el plano:
+
+1. Quita la distorsión del plate antes del nodo, si el track trae con qué (LensDistortion o el ST-map de undistort).
+2. Conecta la cámara del track a `cam` y su nube de puntos a `puntos` (un PointCloudGenerator, o un ReadGeo con la nube exportada).
+3. En **mundo**, elige *matchmove* y aprieta **Generar**. El nodo toma el lente de la cámara del track.
+4. Revisa la línea `estado`: la escala, cuántos puntos usó y su dispersión.
+5. Recorre el plano. Lo estático tiene que quedarse pegado al plate. Si el parallax se ve corto o exagerado, ajusta **escala ×**.
+6. Para un parche, saca el *Setup de proyección* y conecta lo que quieras proyectar (el plate limpio o el DMP del cuadro generado) en lugar del FrameHold del plate.
+
+Sin nube de puntos, la escala sale del piso, y para eso el track tiene que tener el piso en Y = 0.
+
+Si prefieres lo contrario, que el track venga al mundo nivelado y en metros del splat, marca **llevar el track al splat**. El render no cambia, y **sacar** → *Track en el mundo del splat* te entrega la cámara y los puntos del track ya en ese mundo.
+
+## 11. Variante: sumar fotos de set
+
+Si además del plano tienes fotos de la locación (las stills del set, otra cámara u otro ángulo), puedes llevarlas al mundo del track para completar lo que el plano no ve. Son tres pasos tuyos y el resto es automático. Necesitas COLMAP, como dice el [README](README.md#qué-necesitas).
+
+1. **El nodo del plate.** Haz el paso 10 hasta **Generar**: el plate sin distorsión en `plate`, la cámara del track en `cam`, **mundo** en *matchmove* (sin **llevar el track al splat**) y el cuadro elegido.
+2. **Las fotos.** Con ese nodo seleccionado, elige **Nodes > 3D > SHARP Splat: fotos de set** y elige las fotos. Desde ahí el nodo:
+   - exporta cuadros del plate y corre COLMAP, que coloca cada foto en el mundo del track sin mover la cámara del track;
+   - crea, en un backdrop, el Read de cada foto colocada (ya sin distorsión), su cámara y su nodo SHARP Splat;
+   - conecta los puntos de COLMAP a la entrada `puntos` de los nodos nuevos, y también a la del nodo del plate si estaba vacía (ese nodo se vuelve a escalar solo con esos puntos);
+   - genera los nodos nuevos, uno tras otro.
+
+   En una prueba con 3 fotos, COLMAP tardó unos 20 s, y cada foto unos 13 s más. La línea `estado` del nodo del plate dice qué fotos quedaron fuera.
+3. **Juntar.** Selecciona el nodo del plate y los de las fotos, y elige **Nodes > 3D > SHARP Splat: juntar seleccionados**. Conecta el GeoReference que sale a un SplatRender con la cámara del track en `cam`.
+
+Si hace falta, después:
+
+- **Recortar o sacar un matte con una forma:** conecta una FieldShape a la entrada `forma` de un nodo y usa la sección **recortar y matte**.
+- **Viewer 3D lento:** marca **usar proxy** en la pestaña **proxy** del GeoReference. Desmárcalo antes del render final.
 
 ---
 
